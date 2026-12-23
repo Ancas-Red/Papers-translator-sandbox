@@ -1,0 +1,25 @@
+# PDFs y salidas generadas (nunca subir papers ni traducciones)
+*.pdf
+traducidos_*/
+_cache_traducciones/
+_qa_png/
+
+# Entornos virtuales y compilación
+.venv/
+.venv*/
+dist/
+build/
+*.egg-info/
+__pycache__/
+*.py[cod]
+
+# Secretos y variables locales
+.env
+.env.*
+!.env.example
+
+# Logs y temporales
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

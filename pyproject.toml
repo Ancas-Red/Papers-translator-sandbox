@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "papers-translator"
+version = "1.0.0"
+description = "Traductor editorial de papers científicos en PDF (Flujo Libre v3) con Ollama local, Gemini API opcional y respaldo online gratuito."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+authors = [{name = "Ancas-Red"}]
+keywords = ["pdf", "translator", "scientific-papers", "ollama", "reportlab", "pymupdf"]
+dependencies = [
+  "pymupdf>=1.24.0",
+  "reportlab>=4.1.0",
+  "pillow>=10.0.0",
+  "requests>=2.31.0",
+  "rich>=13.7.0",
+]
+
+[project.scripts]
+papers-translator = "papers_translator.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
