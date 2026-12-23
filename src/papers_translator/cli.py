@@ -436,7 +436,34 @@ def _interactive_audit() -> None:
     console.print(tbl)
 
 
+def _warn_if_ollama_missing(context_label: str = "modo sin internet") -> None:
+    """Avisa claramente si Ollama o el modelo recomendado no están listos para traducir offline."""
+    host = get_ollama_host()
+    if list_ollama_models(host, timeout=1.0):
+        return
+    rec_model, _reason = recommend_ollama_model()
+    exe = find_ollama_executable()
+    if exe:
+        msg = (
+            f"[bold yellow]Aviso ({context_label}):[/bold yellow] Ollama está instalado, pero no tiene ningún modelo activo.\n"
+            f"Para traducir [bold]100 % sin internet[/bold] con buena calidad, ejecuta:\n"
+            f"  [cyan]ollama pull {rec_model}[/cyan]\n"
+            f"O abre el asistente guiado con: [cyan]papers-translator --setup[/cyan]"
+        )
+    else:
+        msg = (
+            f"[bold yellow]Aviso ({context_label}):[/bold yellow] No se detectó Ollama en este equipo.\n"
+            f"Para traducir [bold]100 % sin internet[/bold] (y con mejor calidad y privacidad), necesitas:\n"
+            f"  1) Instalar Ollama: [cyan]https://ollama.com/download[/cyan]\n"
+            f"  2) Descargar el modelo recomendado: [cyan]ollama pull {rec_model}[/cyan]\n"
+            f"O ejecuta [cyan]papers-translator --setup[/cyan] (opción [bold][4][/bold] del menú) para configurarlo.\n"
+            f"[dim]Sin Ollama puedes seguir traduciendo con internet (Gemini API opcional o respaldo online gratuito).[/dim]"
+        )
+    console.print(Panel.fit(msg, border_style="yellow"))
+
+
 def _interactive_menu() -> None:
+    _warn_if_ollama_missing("arranque / modo offline")
     while True:
         console.print(
             Panel.fit(
@@ -518,6 +545,9 @@ def main(argv: list[str] | None = None) -> None:
         if ns.out
         else (in_pdf.parent / f"traducidos_{ns.lang}" / f"{in_pdf.stem}-{ns.lang}-flujo-libre.pdf")
     )
+    if ns.engine == "ollama":
+        _warn_if_ollama_missing("motor ollama")
+
     out_path, orig_p, new_p = translate_paper_pdf(
         in_pdf,
         out_pdf,
