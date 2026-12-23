@@ -25,9 +25,14 @@ python -m pip install --upgrade pip
 python -m pip install .
 
 echo.
-echo Ejecutando diagnostico (--doctor)...
-papers-translator --doctor
+echo Ejecutando asistente de configuracion inicial (--setup)...
+papers-translator --setup
+if errorlevel 1 (
+    echo [AVISO] No se pudo completar --setup. Ejecutando diagnostico (--doctor)...
+    papers-translator --doctor
+)
 
 echo.
 echo Listo! Ejecuta: .venv\Scripts\papers-translator.exe
+echo (Puedes repetir el asistente cuando quieras con: papers-translator --setup)
 pause

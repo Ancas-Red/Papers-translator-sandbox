@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from papers_translator import config
 from papers_translator.backends import (
     clean_llm_out,
     load_trans_cache,
@@ -16,6 +19,7 @@ from papers_translator.backends import (
     save_trans_cache,
     translation_looks_corrupt,
 )
+from papers_translator.cli import run_setup
 from papers_translator.layout import (
     clean_pdf_block,
     split_reference_entries,
@@ -82,6 +86,48 @@ class TestPapersTranslatorCore(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0)
         self.assertIn("--doctor", res.stdout)
+        self.assertIn("--setup", res.stdout)
+
+    def test_cache_dir_dotenv_loading_and_save(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "pt_cache"
+            env_overrides = {
+                "PAPERS_TRANSLATOR_CACHE_DIR": str(cache_dir),
+            }
+            with mock.patch.dict(os.environ, env_overrides, clear=False):
+                os.environ.pop("GEMINI_API_KEY", None)
+                os.environ.pop("GEMINI_MODEL", None)
+                env_file = config.get_cache_dir() / ".env"
+                env_file.write_text(
+                    "# config de prueba\nGEMINI_API_KEY=test-placeholder-value\nGEMINI_MODEL=example-flash-model\n",
+                    encoding="utf-8",
+                )
+                config.load_dotenv_simple()
+                self.assertEqual(config.get_gemini_config(), ("test-placeholder-value", "example-flash-model"))
+
+                # save_user_env_vars actualiza sin perder comentarios ni líneas existentes
+                os.environ.pop("GEMINI_MODEL", None)
+                config.save_user_env_vars({"GEMINI_MODEL": "updated-model"})
+                text = env_file.read_text(encoding="utf-8")
+                self.assertIn("# config de prueba", text)
+                self.assertIn("GEMINI_MODEL=updated-model", text)
+                self.assertEqual(config.get_gemini_config()[1], "updated-model")
+
+                os.environ.pop("GEMINI_API_KEY", None)
+                os.environ.pop("GEMINI_MODEL", None)
+
+    def test_setup_done_marker_and_non_interactive_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "pt_cache"
+            with mock.patch.dict(os.environ, {"PAPERS_TRANSLATOR_CACHE_DIR": str(cache_dir)}, clear=False):
+                self.assertFalse(config.is_setup_done())
+                marker = config.mark_setup_done({"version": "1.0.0", "fake_api_key": "must-not-appear"})
+                self.assertTrue(config.is_setup_done())
+                content = marker.read_text(encoding="utf-8")
+                self.assertNotIn("must-not-appear", content)
+
+                with mock.patch.object(sys.stdin, "isatty", return_value=False):
+                    self.assertEqual(run_setup(), 0)
 
 
 if __name__ == "__main__":

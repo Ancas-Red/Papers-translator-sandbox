@@ -6,8 +6,10 @@ import argparse
 import json
 import os
 import platform
+import shutil
 import subprocess
 import sys
+import webbrowser
 from pathlib import Path
 
 from rich.console import Console
@@ -23,8 +25,12 @@ from .config import (
     get_cache_dir,
     get_gemini_config,
     get_ollama_host,
+    get_user_env_path,
+    is_setup_done,
     load_dotenv_simple,
+    mark_setup_done,
     recommend_ollama_model,
+    save_user_env_vars,
 )
 from .fonts import register_unicode_fonts
 from .layout import translate_paper_pdf
@@ -66,6 +72,208 @@ def _pick_path_dialog(kind: str = "file", initial_dir: Path | None = None) -> Pa
         return Path(chosen) if chosen else None
     except Exception:
         return None
+
+
+def _open_url(url: str) -> None:
+    try:
+        webbrowser.open(url)
+    except Exception as exc:
+        console.print(f"[yellow]No se pudo abrir el navegador ({exc}). Abre manualmente: {url}[/yellow]")
+
+
+def _start_ollama_daemon(exe: Path) -> bool:
+    """Intenta arrancar `ollama serve` en segundo plano si no responde."""
+    host = get_ollama_host()
+    if list_ollama_models(host):
+        return True
+    try:
+        kwargs: dict[str, object] = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.Popen([str(exe), "serve"], **kwargs)  # type: ignore[arg-type]
+        import time
+
+        for _ in range(10):
+            time.sleep(0.6)
+            try:
+                import requests
+
+                r = requests.get(f"{host}/api/tags", timeout=1.5)
+                if r.status_code == 200:
+                    return True
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return False
+
+
+def run_setup(force: bool = False) -> int:
+    """Asistente interactivo inicial (--setup) para configurar Ollama local y Gemini API (opcional)."""
+    load_dotenv_simple()
+    if not sys.stdin.isatty():
+        console.print(
+            "[dim]Entrada no interactiva detectada: se omite el asistente --setup. "
+            "Ejecútalo en una terminal interactiva con: papers-translator --setup[/dim]"
+        )
+        return 0
+
+    console.print(
+        Panel.fit(
+            f"[bold cyan]ASISTENTE DE CONFIGURACIÓN INICIAL · Papers Translator v{__version__}[/bold cyan]\n"
+            "Te ayudaré en menos de 1 minuto a dejar listo el mejor motor de traducción.\n"
+            "[dim]Puedes repetir este asistente en cualquier momento con: papers-translator --setup[/dim]",
+            border_style="cyan",
+        )
+    )
+
+    vram = detect_nvidia_vram_mb()
+    rec_model, rec_reason = recommend_ollama_model(vram)
+
+    # --- Paso 1: Ollama local ---
+    console.print("\n[bold cyan]1/2 · Ollama local (recomendado, gratuito y sin conexión)[/bold cyan]")
+    console.print(
+        Panel.fit(
+            "[bold]¿Por qué instalar Ollama en tu ordenador?[/bold]\n"
+            "  • [green]Mayor calidad científica[/green]: coherencia terminológica superior a traductores web gratuitos.\n"
+            "  • [green]100 % privado[/green]: tus artículos PDF no salen de tu equipo.\n"
+            "  • [green]Funciona sin internet[/green] y sin límites diarios ni bloqueos (error 429).\n"
+            f"  • [bold]Modelo recomendado para tu equipo:[/bold] [cyan]{rec_model}[/cyan] ({rec_reason}).",
+            border_style="green",
+        )
+    )
+
+    exe = find_ollama_executable()
+    host = get_ollama_host()
+    models = list_ollama_models(host)
+
+    if not exe and not models:
+        console.print("[yellow]Estado actual:[/yellow] Ollama no está instalado en este equipo.")
+        if Confirm.ask("¿Quieres instalar o descargar Ollama ahora?", default=False):
+            if os.name == "nt" and shutil.which("winget"):
+                console.print("  [bold][1][/bold] Abrir la página oficial (https://ollama.com/download)")
+                console.print("  [bold][2][/bold] Instalar automáticamente con winget (Ollama.Ollama)")
+                console.print("  [bold][0][/bold] Omitir por ahora")
+                inst_pick = Prompt.ask("Opción", choices=["1", "2", "0"], default="1")
+                if inst_pick == "1":
+                    _open_url("https://ollama.com/download")
+                    console.print(
+                        f"[dim]Cuando termine la instalación, abre una terminal nueva y ejecuta: ollama pull {rec_model}[/dim]"
+                    )
+                elif inst_pick == "2":
+                    console.print("[cyan]Ejecutando: winget install Ollama.Ollama ...[/cyan]")
+                    res = subprocess.run(["winget", "install", "Ollama.Ollama"], check=False)
+                    if res.returncode == 0:
+                        exe = find_ollama_executable()
+                        if exe:
+                            console.print(f"[green]Ollama instalado.[/green] Ahora puedes descargar el modelo: [cyan]ollama pull {rec_model}[/cyan]")
+                    else:
+                        console.print("[yellow]winget no completó la instalación. Descárgalo en https://ollama.com/download[/yellow]")
+            elif os.name == "nt":
+                console.print("Descarga el instalador oficial de Ollama para Windows en [cyan]https://ollama.com/download[/cyan].")
+                if Confirm.ask("¿Abrir la página oficial de descarga en el navegador?", default=True):
+                    _open_url("https://ollama.com/download")
+                    console.print(
+                        f"[dim]Cuando termine la instalación, abre una terminal nueva y ejecuta: ollama pull {rec_model}[/dim]"
+                    )
+            elif platform.system() == "Darwin":
+                console.print("En macOS puedes descargar Ollama desde [cyan]https://ollama.com/download[/cyan].")
+                if Confirm.ask("¿Abrir la página oficial de descarga en el navegador?", default=True):
+                    _open_url("https://ollama.com/download")
+            else:
+                console.print(
+                    "En Linux puedes instalar Ollama con el comando oficial:\n"
+                    "  [cyan]curl -fsSL https://ollama.com/install.sh | sh[/cyan]\n"
+                    "O descargarlo desde [cyan]https://ollama.com/download[/cyan]."
+                )
+                if Confirm.ask("¿Abrir la página oficial de descarga en el navegador?", default=False):
+                    _open_url("https://ollama.com/download")
+    elif exe and not models:
+        console.print(f"[yellow]Estado actual:[/yellow] Ollama está instalado ({exe}), pero no hay modelos listos/activos.")
+        if Confirm.ask(f"¿Descargar ahora el modelo recomendado ({rec_model})?", default=True):
+            _start_ollama_daemon(exe)
+            console.print(f"[cyan]Ejecutando: ollama pull {rec_model} ...[/cyan]")
+            res = subprocess.run([str(exe), "pull", rec_model], check=False)
+            if res.returncode == 0:
+                models = list_ollama_models(host)
+                console.print(f"[green]Modelo {rec_model} descargado correctamente.[/green]")
+            else:
+                console.print(
+                    f"[yellow]No se pudo descargar {rec_model} ahora. Reintenta más tarde con:[/yellow] ollama pull {rec_model}"
+                )
+    else:
+        console.print(f"[green]Estado actual:[/green] Ollama activo con modelos: {', '.join(models)}")
+        if rec_model not in models and exe:
+            if Confirm.ask(f"¿Quieres descargar también el modelo recomendado ({rec_model})?", default=False):
+                subprocess.run([str(exe), "pull", rec_model], check=False)
+                models = list_ollama_models(host)
+
+    # --- Paso 2: Gemini API (opcional) ---
+    console.print("\n[bold cyan]2/2 · Gemini API (completamente opcional)[/bold cyan]")
+    console.print(
+        Panel.fit(
+            "[bold]¿Cuándo merece la pena añadir Gemini API?[/bold]\n"
+            "  • Ideal si [yellow]no tienes GPU dedicada[/yellow] o prefieres traducir más rápido en la nube.\n"
+            "  • Puedes obtener una clave en la capa gratuita de [cyan]Google AI Studio[/cyan] (https://aistudio.google.com/apikey).\n"
+            "  • Es [bold]totalmente opcional[/bold]: puedes omitirlo y usar Ollama local o el respaldo online gratuito.\n"
+            f"  • Si la configuras, se guarda solo en tu equipo en: [dim]{get_user_env_path()}[/dim]",
+            border_style="blue",
+        )
+    )
+
+    g_key, g_model = get_gemini_config()
+    gemini_configured = bool(g_key and g_model)
+    should_ask_gemini = True
+    if gemini_configured:
+        console.print(f"[green]Gemini API ya está configurada[/green] (modelo: [cyan]{g_model}[/cyan]; clave oculta por seguridad).")
+        should_ask_gemini = Confirm.ask("¿Quieres actualizar la configuración de Gemini API?", default=False)
+    else:
+        should_ask_gemini = Confirm.ask("¿Quieres configurar ahora una clave de Gemini API (opcional)?", default=False)
+
+    if should_ask_gemini:
+        entered_key = Prompt.ask(
+            "Pega tu GEMINI_API_KEY (entrada oculta; deja en blanco para omitir)",
+            password=True,
+            default="",
+            show_default=False,
+        ).strip()
+        if entered_key:
+            entered_model = Prompt.ask(
+                "Introduce tu GEMINI_MODEL (copia el ID exacto desde Google AI Studio, ej. tu modelo Flash; en blanco para omitir)",
+                default="",
+                show_default=False,
+            ).strip()
+            if entered_model:
+                saved_to = save_user_env_vars(
+                    {"GEMINI_API_KEY": entered_key, "GEMINI_MODEL": entered_model}
+                )
+                gemini_configured = True
+                console.print(
+                    f"[green]Gemini API guardada correctamente[/green] en [dim]{saved_to}[/dim] "
+                    f"(modelo: [cyan]{entered_model}[/cyan]; la clave nunca se muestra ni se sube a GitHub)."
+                )
+            else:
+                console.print(
+                    "[yellow]No se guardó Gemini API porque falta GEMINI_MODEL. "
+                    "Ambas variables son necesarias; puedes reintentarlo con --setup.[/yellow]"
+                )
+        else:
+            console.print("[dim]Gemini API omitida.[/dim]")
+
+    marker = mark_setup_done(
+        {
+            "version": __version__,
+            "ollama_installed": bool(exe or models),
+            "ollama_models_count": len(models),
+            "gemini_configured": gemini_configured,
+        }
+    )
+    console.print(f"\n[green]Configuración inicial guardada.[/green] Marcador: [dim]{marker}[/dim]\n")
+    run_doctor()
+    return 0
 
 
 def run_doctor() -> int:
@@ -240,8 +448,9 @@ def _interactive_menu() -> None:
         console.print("  [bold][1][/bold] Traducir un paper o carpeta de PDFs")
         console.print("  [bold][2][/bold] Diagnóstico del sistema (--doctor)")
         console.print("  [bold][3][/bold] Auditar PDFs existentes (solapes/desbordes)")
+        console.print("  [bold][4][/bold] Asistente de configuración inicial (--setup)")
         console.print("  [bold][0][/bold] Salir\n")
-        choice = Prompt.ask("Elige una opción", choices=["1", "2", "3", "0"], default="1")
+        choice = Prompt.ask("Elige una opción", choices=["1", "2", "3", "4", "0"], default="1")
         if choice == "0":
             break
         if choice == "1":
@@ -250,6 +459,8 @@ def _interactive_menu() -> None:
             run_doctor()
         elif choice == "3":
             _interactive_audit()
+        elif choice == "4":
+            run_setup(force=True)
         Prompt.ask("\nPulsa Enter para volver al menú", default="")
 
 
@@ -257,6 +468,8 @@ def main(argv: list[str] | None = None) -> None:
     load_dotenv_simple()
     args = argv if argv is not None else sys.argv[1:]
     if not args:
+        if sys.stdin.isatty() and not is_setup_done():
+            run_setup()
         _interactive_menu()
         return
 
@@ -278,9 +491,16 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--max-pages", type=int, default=None, help="Límite opcional de páginas")
     parser.add_argument("--audit", action="store_true", help="Ejecutar auditoría QA al finalizar")
     parser.add_argument("--doctor", action="store_true", help="Ejecutar diagnóstico del sistema")
+    parser.add_argument(
+        "--setup",
+        action="store_true",
+        help="Ejecutar el asistente interactivo de configuración inicial (Ollama y Gemini API opcional)",
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 
     ns = parser.parse_args(args)
+    if ns.setup:
+        sys.exit(run_setup(force=True))
     if ns.doctor:
         sys.exit(run_doctor())
 

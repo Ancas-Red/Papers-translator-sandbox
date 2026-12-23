@@ -4,16 +4,62 @@ Traductor editorial de papers científicos en PDF pensado para conservar la estr
 
 Combina **PyMuPDF** para analizar el documento (paleta editorial, tipografía, columnas, tablas, ecuaciones y gráficos raster o vectoriales) y **ReportLab** para recomponer un PDF limpio a partir del flujo traducido.
 
-## Qué hace
+## Arquitectura y entorno portable
 
-- **Portada y cabecera editorial:** recorta a 300 DPI el encabezado o banner superior de la página 1 (logos, sellos Open Access, barras de metadatos) y respeta el tamaño de página de origen.
-- **Paleta y tipografía dinámicas:** detecta los colores dominantes de títulos, enlaces y cajas de resumen, y distingue familias serif y sans-serif (fuentes TTF Unicode del sistema en Windows, macOS y Linux).
-- **Maquetación adaptativa (1 o 2 columnas):** conserva artículos de 1 columna (p. ej. *Nature*, *MDPI*) y de 2 columnas (p. ej. *ACS*), filtrando encabezados/pies repetidos y marcas de agua verticales en el margen.
-- **Ecuaciones, figuras y esquemas vectoriales:** recorta ecuaciones con notación matemática compleja, imágenes y esquemas vectoriales agrupados a 300 DPI, emparejando los pies de figura traducidos.
-- **Tablas:** las tablas de texto se renderizan con ajuste de palabra natural (sin cortes en mitad de palabra); las tablas con alta densidad matemática se conservan como recorte nítido a 300 DPI.
-- **Referencias intactas:** mantiene las citas bibliográficas en su idioma original y sin perder numeración en formatos `(1)`, `[1]` o `1.`.
-- **Auditoría QA integrada (`--audit`):** detecta páginas vacías, desbordes, solapes de texto y fuentes demasiado pequeñas mediante PyMuPDF.
-- **Caché persistente SHA-256:** evita retraducir segmentos ya procesados al repetir ejecuciones o ajustar parámetros.
+![Arquitectura del entorno Papers Translator (Flujo Libre v3)](docs/images/arquitectura_entorno.png)
+
+```mermaid
+flowchart LR
+    A["Python 3.10+"] --> B["Entorno aislado (.venv)"]
+    B --> C["5 deps ligeras:<br/>pymupdf · reportlab<br/>pillow · requests · rich"]
+    C --> D{"Motor (--engine auto)"}
+    D -->|"1. Sin internet"| E["Ollama local<br/>(qwen2.5:3b / 7b)"]
+    D -->|"2. Opcional nube"| F["Gemini API<br/>(.env del usuario)"]
+    D -->|"3. Respaldo web"| G["Google / MyMemory"]
+    E --> H["Motor Flujo Libre v3<br/>+ Caché SHA-256"]
+    F --> H
+    G --> H
+    H --> I["PDF traducido<br/>+ audit_pdf() QA"]
+```
+
+## Qué hace cada parte del proyecto
+
+| Módulo | Función principal |
+| --- | --- |
+| `cli.py` | Menú interactivo con `rich`, asistente inicial `--setup`, diagnóstico `--doctor` y comandos por línea de comandos. |
+| `config.py` | Rutas multiplataforma de caché, lectura/escritura segura del `.env` global del usuario, marcador `setup_done.json` y detección de GPU/VRAM NVIDIA. |
+| `fonts.py` | Detección y registro automático de fuentes TTF Unicode del sistema (Windows, macOS y Linux) para tildes, eñes y símbolos científicos. |
+| `backends.py` | Motores de traducción (Ollama local, Gemini API REST opcional y respaldo Google/MyMemory), lotes `<<<k>>>`, limpieza de respuestas y caché persistente SHA-256. |
+| `layout.py` | Motor **Flujo Libre v3**: portada y cabecera editorial a 300 DPI, paleta dinámica, 1 o 2 columnas, tablas, ecuaciones/figuras vectoriales y referencias intactas. |
+| `qa.py` | Auditoría automática (`audit_pdf()`) que comprueba páginas vacías, desbordes de margen, solapes de texto/imagen y tamaños de fuente mínimos. |
+
+## Las 5 dependencias directas (y qué NO se instala)
+
+En `pyproject.toml` solo hay **5 dependencias directas de Python** (`pip` añade automáticamente las subdependencias ligeras necesarias):
+
+| Paquete | Para qué sirve |
+| --- | --- |
+| `pymupdf` | Lee el PDF original, extrae texto/geometría/dibujos vectoriales, genera recortes a 300 DPI y ejecuta la auditoría QA. |
+| `reportlab` | Construye el nuevo PDF traducido con estilos editoriales, columnas, tablas y fluidez de texto sin solapes. |
+| `pillow` | Procesa y optimiza los recortes de imágenes, portadas, gráficos y esquemas vectoriales. |
+| `requests` | Realiza las peticiones HTTP hacia Ollama local (`127.0.0.1:11434`), Gemini API o los traductores web gratuitos. |
+| `rich` | Dibuja el menú interactivo, las tablas de diagnóstico (`--doctor`), el asistente inicial (`--setup`) y el progreso. |
+
+### Por qué **NO** incluye `pdf2zh`, PyTorch ni CUDA
+
+Herramientas como `pdf2zh` arrastran **PyTorch, CUDA, modelos pesados de layout y gigabytes de descargas** que suelen fallar entre distintas versiones de Windows, macOS (Apple Silicon) o Linux y requieren configuración compleja de controladores. Flujo Libre v3 prescinde intencionadamente de todo eso para ofrecer una instalación ligera, reproducible y portable en cualquier ordenador con Python 3.10+.
+
+## Con internet vs Sin internet
+
+El modo por defecto (`--engine auto`) sigue este orden automático:
+
+| Modo | Motor | ¿Necesita internet? | Privacidad | Calidad / Velocidad / Límites |
+| --- | --- | --- | --- | --- |
+| **Offline (recomendado)** | **Ollama local** (`qwen2.5:3b` hasta 6 GB VRAM o CPU/Metal; `qwen2.5:7b` con más VRAM) | **No** (solo para descargar el modelo la primera vez) | **100 % privado** (el PDF no sale de tu equipo) | Buena coherencia científica, **sin límites diarios ni bloqueos 429**. |
+| **Online (opcional)** | **Gemini API** (clave propia de Google AI Studio) | **Sí** | Se envía el texto a la API de Google | Ideal si **no tienes GPU dedicada** y quieres traducción rápida en la nube (según cuota de tu clave). |
+| **Online (respaldo automático)** | **Google / MyMemory** | **Sí** | Se envía el texto a servicios públicos gratuitos | Funciona sin instalar nada extra, pero tiene menor coherencia terminológica y puede sufrir límites de uso (`429`). |
+
+> **Limitación honesta:** con modelos locales pequeños (3B) pueden persistir pequeños matices léxicos en español que no impiden la lectura pero conviene revisar en textos finales de publicación. Los tiempos reales dependen de la GPU/CPU disponible y del tamaño del PDF.
 
 ## Galería comparativa (antes / después)
 
@@ -28,73 +74,117 @@ Portada original (izquierda) frente a la salida traducida al español con Flujo 
 ### *Land* — MDPI (1 columna, barra lateral de metadatos en portada)
 ![Comparativa Land MDPI: original y traducción al español](docs/images/compare_mdpi.png)
 
-## Portabilidad real y motores de traducción
+## Instalación manual paso a paso (sin necesitar IA)
 
-Este repositorio **no** depende de PyTorch/CUDA ni de herramientas externas como `pdf2zh`. Su `pyproject.toml` declara únicamente **5 dependencias directas de Python** (al instalar `pymupdf`, pip añade sus propias dependencias transitivas automáticamente):
+El único requisito previo es **Python 3.10 o superior**. Comprueba si ya lo tienes abriendo una terminal y escribiendo `python --version` (en macOS/Linux suele ser `python3 --version`). Si no está instalado, descárgalo desde [python.org/downloads](https://www.python.org/downloads/) *(en Windows marca la casilla **"Add python.exe to PATH"**)*.
 
-- `pymupdf` (lectura, análisis geométrico, recortes a 300 DPI y auditoría QA)
-- `reportlab` (composición editorial del PDF de salida)
-- `pillow` (procesado de imágenes y recortes)
-- `requests` (llamadas HTTP a Ollama, Gemini API o respaldo online)
-- `rich` (interfaz CLI, diagnóstico `--doctor` y menú interactivo)
+### Opción A — Windows (PowerShell)
 
-Respecto a los motores de traducción (`--engine auto`, comportamiento por defecto):
-
-1. **Ollama local (recomendado, gratuito y sin conexión):** el comando `--doctor` y la selección automática detectan tu VRAM NVIDIA (si existe) y sugieren un modelo adecuado (por ejemplo `qwen2.5:3b` para equipos sin GPU dedicada o hasta 6 GB de VRAM, y `qwen2.5:7b` para 8–10 GB o más). Si Ollama está instalado pero cerrado, el programa intenta arrancarlo automáticamente. No se descarga ningún modelo sin que tú lo pidas (`ollama pull ...`).
-2. **Gemini API (opcional):** útil si no tienes GPU dedicada y prefieres traducir en la nube. Copia `.env.example` como `.env` y define tanto `GEMINI_API_KEY` como `GEMINI_MODEL`. Si falta alguna de las dos variables, el motor se considera no configurado (el modelo nunca va fijado en el código fuente).
-3. **Respaldo online gratuito (Google / MyMemory):** si no hay Ollama local activo ni Gemini configurado, la herramienta recurre automáticamente a estos servicios públicos para que funcione tras instalar las 5 dependencias. Ten en cuenta que estos servicios pueden aplicar límites de uso (`429`) y ofrecen menor coherencia terminológica que un LLM local o Gemini.
-
-> **Limitación honesta:** con modelos pequeños locales (3B) pueden persistir pequeños matices léxicos en español que no impiden la lectura pero conviene revisar en textos finales de publicación. Los tiempos reales dependen de la GPU/CPU disponible y del tamaño del PDF.
-
-## Instalación en 2 pasos
-
-Requiere **Python 3.10 o superior**.
-
-### Windows (PowerShell o doble clic)
-
-1. Clona el repositorio y ejecuta el instalador automático:
+1. Crea una carpeta para la herramienta, crea un entorno aislado `.venv` y actívalo:
    ```powershell
-   git clone https://github.com/Ancas-Red/Papers-translator-sandbox.git
-   cd Papers-translator-sandbox
-   .\scripts\install_windows.bat
+   mkdir papers-translator
+   cd papers-translator
+   python -m venv .venv
+   .\.venv\Scripts\Activate.ps1
    ```
-2. *(Opcional, recomendado)* Instala [Ollama](https://ollama.com/download) y descarga el modelo sugerido por `--doctor`, por ejemplo:
+   *(Si PowerShell bloquea `Activate.ps1`, usa `cmd` y ejecuta `.venv\Scripts\activate.bat`, o ejecuta `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` una sola vez.)*
+2. Instala el programa directamente desde GitHub:
    ```powershell
-   ollama pull qwen2.5:3b
+   python -m pip install --upgrade pip
+   pip install git+https://github.com/Ancas-Red/Papers-translator-sandbox.git
+   ```
+3. Ejecuta el asistente de configuración inicial:
+   ```powershell
+   papers-translator --setup
+   ```
+4. Comprueba el estado de tu equipo:
+   ```powershell
+   papers-translator --doctor
+   ```
+5. Abre el programa:
+   ```powershell
+   papers-translator
    ```
 
-### Linux / macOS
+### Opción B — macOS (Terminal)
 
-1. Clona el repositorio y ejecuta el instalador:
+1. Crea la carpeta, el entorno aislado `.venv` y actívalo:
    ```bash
-   git clone https://github.com/Ancas-Red/Papers-translator-sandbox.git
-   cd Papers-translator-sandbox
-   chmod +x scripts/install_unix.sh
-   ./scripts/install_unix.sh
+   mkdir -p ~/papers-translator
+   cd ~/papers-translator
+   python3 -m venv .venv
+   source .venv/bin/activate
    ```
-2. *(Opcional, recomendado)* Instala [Ollama](https://ollama.com/download) y descarga el modelo sugerido por `--doctor`, por ejemplo:
+2. Instala desde GitHub:
    ```bash
-   ollama pull qwen2.5:3b
+   python -m pip install --upgrade pip
+   pip install git+https://github.com/Ancas-Red/Papers-translator-sandbox.git
+   ```
+3. Configura, verifica y abre:
+   ```bash
+   papers-translator --setup
+   papers-translator --doctor
+   papers-translator
    ```
 
-### Instalación manual alternativa (cualquier sistema)
+### Opción C — Linux (Terminal)
 
-```bash
-python -m venv .venv
-# Windows: .venv\Scripts\activate
-# Linux/macOS: source .venv/bin/activate
-pip install .
-```
+1. Crea la carpeta, el entorno aislado `.venv` y actívalo *(en Ubuntu/Debian puede hacer falta `sudo apt install python3-venv python3-tk`)*:
+   ```bash
+   mkdir -p ~/papers-translator
+   cd ~/papers-translator
+   python3 -m venv .venv
+   source .venv/bin/activate
+   ```
+2. Instala desde GitHub:
+   ```bash
+   python -m pip install --upgrade pip
+   pip install git+https://github.com/Ancas-Red/Papers-translator-sandbox.git
+   ```
+3. Configura, verifica y abre:
+   ```bash
+   papers-translator --setup
+   papers-translator --doctor
+   papers-translator
+   ```
 
-## Uso
+### Alternativa con instalador del repositorio clonado
+
+Si prefieres clonar el repositorio completo (para consultar pruebas o scripts):
+
+- **Windows:** `git clone https://github.com/Ancas-Red/Papers-translator-sandbox.git`, entra en la carpeta y ejecuta `.\scripts\install_windows.bat` (o haz doble clic sobre el archivo).
+- **Linux / macOS:** `git clone https://github.com/Ancas-Red/Papers-translator-sandbox.git`, entra en la carpeta y ejecuta `chmod +x scripts/install_unix.sh && ./scripts/install_unix.sh`.
+
+Ambos instaladores crean `.venv`, instalan el paquete y lanzan automáticamente `papers-translator --setup`.
+
+## ¿Qué pregunta el asistente `papers-translator --setup`?
+
+Se ejecuta **automáticamente una sola vez** la primera vez que abres `papers-translator` sin argumentos en una terminal interactiva (y nunca molesta en comandos automáticos como `papers-translator paper.pdf` o `--doctor`). También puedes repetirlo cuando quieras con `papers-translator --setup` o desde la opción `[4]` del menú principal.
+
+Solo hace **2 preguntas claras**:
+
+1. **Ollama local (recomendado):** explica por qué mejora la calidad, la privacidad y el uso sin internet, y te recomienda el modelo adecuado para tu GPU/CPU (por ejemplo `qwen2.5:3b`).
+   - Si no está instalado, te ofrece abrir `https://ollama.com/download` (o usar `winget install Ollama.Ollama` en Windows / mostrar el comando `curl` en Linux).
+   - Si ya está instalado pero sin el modelo recomendado, te ofrece ejecutar `ollama pull <modelo>`.
+2. **Gemini API (totalmente opcional):** pensado para quien **no tiene GPU dedicada** y prefiere traducir en la nube con la capa gratuita de [Google AI Studio](https://aistudio.google.com/apikey).
+   - Puedes dejarlo en blanco para omitirlo.
+   - Si introduces tu `GEMINI_API_KEY` (entrada oculta) y tu `GEMINI_MODEL`, se guardan **solo en tu ordenador** en el archivo global `.env` de la carpeta de caché (`%LOCALAPPDATA%\papers-translator\.env` en Windows, `~/Library/Caches/papers-translator/.env` en macOS o `~/.cache/papers-translator/.env` en Linux). Nunca se muestra la clave por pantalla ni se sube a GitHub.
+
+Al terminar guarda `setup_done.json` en esa misma carpeta de caché y muestra `papers-translator --doctor`.
+
+## Uso diario
 
 ### Menú interactivo
-
-Si ejecutas el comando sin argumentos, se abre un menú guiado con `rich` (elegir PDF o carpeta, idioma destino, motor y auditoría):
 
 ```bash
 papers-translator
 ```
+
+Desde el menú puedes:
+- `[1]` Traducir un archivo PDF o una carpeta entera de PDFs (con ventana gráfica o pegando ruta).
+- `[2]` Ejecutar el diagnóstico del sistema (`--doctor`).
+- `[3]` Auditar PDFs ya traducidos (páginas vacías, desbordes, solapes).
+- `[4]` Repetir el asistente de configuración inicial (`--setup`).
 
 ### Línea de comandos (CLI)
 
@@ -121,32 +211,25 @@ Opciones disponibles:
 | `--model` | Modelo de Ollama preferido | detección automática |
 | `--max-pages` | Límite opcional de páginas a procesar | todas |
 | `--audit` | Ejecuta la auditoría QA al finalizar e imprime el JSON | desactivado |
+| `--setup` | Ejecuta el asistente interactivo de configuración inicial (Ollama y Gemini API opcional) | — |
 | `--doctor` | Diagnostica el entorno y recomienda configuración | — |
 | `--version` | Muestra la versión instalada | — |
 
-### Diagnóstico del sistema (`--doctor`)
+## Configuración manual opcional con `.env`
 
-Antes de traducir por primera vez (o al cambiar de ordenador), ejecuta:
-
-```bash
-papers-translator --doctor
-```
-
-Comprueba la versión de Python, el sistema operativo, las fuentes Unicode disponibles para ReportLab, la GPU/VRAM NVIDIA detectada, el estado de Ollama local y los modelos instalados, la configuración opcional de Gemini API en `.env` y la ruta multiplataforma de caché.
-
-## Configuración opcional con `.env`
-
-Copia `.env.example` como `.env` si quieres fijar parámetros sin pasar flags (el archivo `.env` está ignorado en `.gitignore`):
+Además del asistente `--setup`, puedes copiar `.env.example` como `.env` en tu carpeta de trabajo (está ignorado por `.gitignore`) o editar el `.env` global en la carpeta de caché:
 
 ```env
 OLLAMA_HOST=http://127.0.0.1:11434
 OLLAMA_MODEL=qwen2.5:3b
 
 GEMINI_API_KEY=
-GEMINI_MODEL=gemini-3.8-flash
+GEMINI_MODEL=
 ```
 
-Para cambiar la ubicación de la caché de traducciones, puedes definir `PAPERS_TRANSLATOR_CACHE_DIR`.
+*(Escribe en `GEMINI_MODEL` el identificador exacto del modelo disponible en tu cuenta de Google AI Studio.)*
+
+Para cambiar la ubicación de la caché de traducciones, define `PAPERS_TRANSLATOR_CACHE_DIR`.
 
 ## Estructura del proyecto
 
@@ -158,12 +241,13 @@ Papers-translator-sandbox/
 │   ├── install_windows.bat
 │   └── install_unix.sh
 ├── docs/images/
+│   ├── arquitectura_entorno.png
 │   ├── compare_acs.png
 │   ├── compare_nature.png
 │   └── compare_mdpi.png
 ├── src/papers_translator/
-│   ├── cli.py        # CLI y menú interactivo Rich + --doctor
-│   ├── config.py     # Carga de .env, rutas de caché y detección de GPU/VRAM
+│   ├── cli.py        # CLI, menú interactivo Rich, --setup y --doctor
+│   ├── config.py     # Carga/guardado de .env, caché, setup_done.json y GPU/VRAM
 │   ├── fonts.py      # Registro multiplataforma de fuentes TTF Unicode
 │   ├── backends.py   # Ollama local, Gemini REST opcional, respaldo online y caché SHA-256
 │   ├── layout.py     # Motor Flujo Libre v3 (PyMuPDF + ReportLab)

@@ -24,8 +24,14 @@ python -m pip install --upgrade pip
 python -m pip install .
 
 echo ""
-echo "Ejecutando diagnóstico (--doctor)..."
-papers-translator --doctor
+echo "Ejecutando asistente de configuración inicial (--setup)..."
+if [ -t 0 ]; then
+  papers-translator --setup || papers-translator --doctor
+else
+  echo "[AVISO] Terminal no interactiva: omitiendo --setup. Ejecútalo después con: papers-translator --setup"
+  papers-translator --doctor
+fi
 
 echo ""
 echo "Listo! Ejecuta: source .venv/bin/activate && papers-translator"
+echo "(Puedes repetir el asistente cuando quieras con: papers-translator --setup)"
