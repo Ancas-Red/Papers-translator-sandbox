@@ -1663,6 +1663,22 @@ def translate_paper_pdf(
                     break
 
         in_p0_abstract = False
+        p0_extra_body_elements: list[dict[str, Any]] = []
+
+        # Calcular el tamaño máximo real del título para no absorber autores ni bloques de Abstract/Intro
+        title_max_sz = 0.0
+        for b in p0_dict_blocks:
+            bb = pymupdf.Rect(b["bbox"])
+            if bb.y0 >= profile["title_y0"] - 6.0 and bb.y0 <= profile["title_y1"] + 4.0 and bb.x0 < pw - 35:
+                sps = [
+                    s for ln in b.get("lines", []) if abs(ln.get("dir", (1, 0))[0]) >= 0.85
+                    for s in ln.get("spans", []) if s.get("text", "").strip()
+                ]
+                if sps:
+                    title_max_sz = max(title_max_sz, max(s["size"] for s in sps))
+        if title_max_sz < 12.0:
+            title_max_sz = 12.0
+
         for b in p0_dict_blocks:
             bb = pymupdf.Rect(b["bbox"])
             if bb.x0 > pw - 35 or bb.y1 < banner_bot or bb.y0 > profile["body_bot"]:
@@ -1702,7 +1718,13 @@ def translate_paper_pdf(
                 p0_used_rects.append(bb)
                 continue
 
-            if bb.y0 <= profile["title_y1"] + 4.0 and bb.y0 >= profile["title_y0"] - 6.0 and max_sz >= 12.0:
+            if (
+                bb.y0 <= profile["title_y1"] + 4.0
+                and bb.y0 >= profile["title_y0"] - 6.0
+                and max_sz >= max(12.0, title_max_sz * 0.88)
+                and len(txt) < 260
+                and not re.search(r"\b(?:Abstract|Keywords|Introduction)\b", txt, re.I)
+            ):
                 title_raw = (title_raw + " " + txt).strip()
                 p0_used_rects.append(bb)
                 continue
@@ -1730,6 +1752,50 @@ def translate_paper_pdf(
 
                 if keywords_raw:
                     continue
+
+                # Caso Word/conferencia: bloque gigante que fusiona afiliaciones + Abstract + Keywords + 1. Introduction
+                if re.search(r"\b(?:Abstract|Resumen)\s*[\-:—.]", txt, re.I) and (
+                    re.search(r"\b(?:Keywords|Palabras\s+clave)\s*:", txt, re.I)
+                    or re.search(r"\b(?:\d+\.?\s+)?(?:Introduction|Introducción)\b", txt, re.I)
+                ):
+                    m_ab = re.search(r"\b(?:Abstract|Resumen)\s*[\-:—.]\s*", txt, re.I)
+                    if m_ab:
+                        before_ab = txt[:m_ab.start()].strip()
+                        after_ab = txt[m_ab.end():].strip()
+                        if before_ab and _AFFIL_META_RE.search(before_ab):
+                            p0_affil_notes.append(before_ab)
+                        m_kw_in = re.search(r"\b(?:Keywords|Palabras\s+clave)\s*:\s*", after_ab, re.I)
+                        m_in_in = re.search(r"(?:^|\s)((?:\d+\.?\s+)?(?:Introduction|Introducción))\b\s*", after_ab, re.I)
+                        if m_kw_in and (not m_in_in or m_kw_in.start() < m_in_in.start()):
+                            ab_chunk = after_ab[:m_kw_in.start()].strip()
+                            if ab_chunk:
+                                abstract_parts.append(ab_chunk)
+                            rest_kw = after_ab[m_kw_in.end():].strip()
+                            m_in_after = re.search(r"(?:^|\s)((?:\d+\.?\s+)?(?:Introduction|Introducción))\b\s*", rest_kw, re.I)
+                            if m_in_after:
+                                keywords_raw = rest_kw[:m_in_after.start()].strip()
+                                intro_head = m_in_after.group(1).strip()
+                                intro_body = rest_kw[m_in_after.end():].strip()
+                                p0_extra_body_elements.append({"kind": "h1", "text": intro_head, "page": 1})
+                                if intro_body:
+                                    p0_extra_body_elements.append({"kind": "body", "text": intro_body, "page": 1})
+                            else:
+                                keywords_raw = rest_kw
+                        elif m_in_in:
+                            ab_chunk = after_ab[:m_in_in.start()].strip()
+                            if ab_chunk:
+                                abstract_parts.append(ab_chunk)
+                            intro_head = m_in_in.group(1).strip()
+                            intro_body = after_ab[m_in_in.end():].strip()
+                            p0_extra_body_elements.append({"kind": "h1", "text": intro_head, "page": 1})
+                            if intro_body:
+                                p0_extra_body_elements.append({"kind": "body", "text": intro_body, "page": 1})
+                        else:
+                            abstract_parts.append(after_ab)
+                        p0_used_rects.append(bb)
+                        p0_body_y_start = max(p0_body_y_start, bb.y1 + 0.2)
+                        in_p0_abstract = False
+                        continue
 
                 m_kw = re.match(r"^(?:KEYWORDS|PALABRAS\s+CLAVE)\b\s*[:.]?\s*", txt, re.I)
                 if m_kw and len(txt) < 600:
@@ -1784,7 +1850,7 @@ def translate_paper_pdf(
         if not title_raw:
             title_raw = pdf_path.stem.replace("_", " ")
 
-        elements: list[dict[str, Any]] = []
+        elements: list[dict[str, Any]] = list(p0_extra_body_elements)
         ref_raw_blocks: list[str] = []
         in_references = False
         after_references = False
@@ -1997,7 +2063,28 @@ def translate_paper_pdf(
                 }
                 if _CAPTION_RE.match(txt) and len(txt) < 900 and not in_references:
                     if re.match(r"^(?:Figure|Fig\.?|Scheme|Chart|Table|Tabla|Figura|Esquema)\s*\d+\s*[\.:]", txt, re.I) or (is_bold and len(txt) < 420):
-                        cap_items.append(item)
+                        # Separar subtítulos numerados pegados tras el pie de figura (ej. "Fig 1. ... 2.2. SWAT: ...")
+                        m_emb = re.search(r"\s+(\d+\.\d+\.?\s+[A-ZÁÉÍÓÚÑ].*)$", txt)
+                        if m_emb and m_emb.start() >= 12:
+                            cap_only = txt[:m_emb.start()].strip()
+                            tail_txt = m_emb.group(1).strip()
+                            cap_item = dict(item)
+                            cap_item["text"] = cap_only
+                            cap_items.append(cap_item)
+                            tail_item = dict(item)
+                            tail_item["text"] = tail_txt
+                            tail_item["rect"] = pymupdf.Rect(bb.x0, bb.y0 + 12.0, bb.x1, bb.y1)
+                            tail_item["runin_chain"] = []
+                            tail_item["runin_h"] = None
+                            tail_item["runin_rest"] = None
+                            m_th = re.match(r"^(\d+\.\d+\.?\s+[^.:]{2,45}[:.]?)\s+(.*)$", tail_txt)
+                            if m_th:
+                                tail_item["runin_chain"] = [("h2", m_th.group(1).strip()), ("body", m_th.group(2).strip())]
+                                tail_item["runin_h"] = m_th.group(1).strip()
+                                tail_item["runin_rest"] = m_th.group(2).strip()
+                            raw_text_items.append(tail_item)
+                        else:
+                            cap_items.append(item)
                         continue
                 raw_text_items.append(item)
 
@@ -2021,11 +2108,30 @@ def translate_paper_pdf(
 
             all_visuals = fig_items + page_tables
             paired_vis, used_cap_idxs = _pair_figures_and_captions(all_visuals, cap_items, pw)
+            consumed_raw_idxs: set[int] = set()
             for vi, vis in enumerate(all_visuals):
                 if vi in paired_vis:
-                    vis["caption"] = paired_vis[vi]["text"]
-                    if paired_vis[vi]["is_wide"]:
+                    cap_obj = paired_vis[vi]
+                    cap_text_full = cap_obj["text"]
+                    cr = cap_obj["rect"]
+                    # Anexar continuación de 1 línea del pie de figura si PyMuPDF la separó en otro bloque
+                    if not cap_text_full.rstrip().endswith((".", "!", "?")):
+                        for ri, r_it in enumerate(raw_text_items):
+                            if ri in consumed_raw_idxs:
+                                continue
+                            rr = r_it["rect"]
+                            rt = r_it["text"].strip()
+                            x_ov = max(0.0, min(cr.x1, rr.x1) - max(cr.x0, rr.x0))
+                            dy = rr.y0 - cr.y1
+                            if -2.0 <= dy <= 10.0 and x_ov >= 25.0 and 0 < len(rt) < 160 and not re.match(r"^\d+(\.\d+)*\.?\s+", rt):
+                                cap_text_full = f"{cap_text_full} {rt}".strip()
+                                consumed_raw_idxs.add(ri)
+                                break
+                    vis["caption"] = cap_text_full
+                    if cap_obj["is_wide"]:
                         vis["is_wide"] = True
+            if consumed_raw_idxs:
+                raw_text_items = [r_it for ri, r_it in enumerate(raw_text_items) if ri not in consumed_raw_idxs]
             for ci, cp in enumerate(cap_items):
                 if ci not in used_cap_idxs:
                     raw_text_items.append(cp)
