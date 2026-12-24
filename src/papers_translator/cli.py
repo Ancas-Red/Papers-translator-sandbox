@@ -51,6 +51,45 @@ def _open_path(path: Path) -> None:
         console.print(f"[yellow]No se pudo abrir automáticamente ({exc}). Ruta: {path}[/yellow]")
 
 
+def _pick_path_powershell(kind: str = "file", initial_dir: Path | None = None) -> Path | None:
+    """Fallback nativo de Windows usando PowerShell WinForms (funciona en Python embeddable sin tkinter)."""
+    if os.name != "nt":
+        return None
+    init = str(initial_dir) if initial_dir and initial_dir.exists() else str(Path.cwd())
+    init_escaped = init.replace("'", "''")
+    if kind == "folder":
+        ps_script = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
+            "$d.Description = 'Selecciona una carpeta'; "
+            f"$d.SelectedPath = '{init_escaped}'; "
+            "if ($d.ShowDialog() -eq 'OK') { [Console]::Out.Write($d.SelectedPath) }"
+        )
+    else:
+        ps_script = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$d = New-Object System.Windows.Forms.OpenFileDialog; "
+            "$d.Title = 'Selecciona un archivo PDF'; "
+            f"$d.InitialDirectory = '{init_escaped}'; "
+            "$d.Filter = 'Archivos PDF (*.pdf)|*.pdf|Todos los archivos (*.*)|*.*'; "
+            "if ($d.ShowDialog() -eq 'OK') { [Console]::Out.Write($d.FileName) }"
+        )
+    try:
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-STA", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        chosen = (res.stdout or "").strip()
+        if res.returncode == 0 and chosen:
+            return Path(chosen)
+    except Exception:
+        pass
+    return None
+
+
 def _pick_path_dialog(kind: str = "file", initial_dir: Path | None = None) -> Path | None:
     try:
         import tkinter as tk
@@ -71,7 +110,7 @@ def _pick_path_dialog(kind: str = "file", initial_dir: Path | None = None) -> Pa
         root.destroy()
         return Path(chosen) if chosen else None
     except Exception:
-        return None
+        return _pick_path_powershell(kind=kind, initial_dir=initial_dir)
 
 
 def _open_url(url: str) -> None:

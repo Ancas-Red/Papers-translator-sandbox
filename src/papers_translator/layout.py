@@ -39,7 +39,7 @@ from reportlab.platypus import (
     TableStyle,
 )
 from rich.console import Console
-from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
+from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn, TimeRemainingColumn
 
 from .backends import _NO_TRANSLATE_RE, resolve_engine, translate_batch_cached
 from .config import get_cache_dir
@@ -2177,12 +2177,31 @@ def translate_paper_pdf(
                         if cell.strip() and not _is_table_code_cell(cell):
                             _queue_trans("cell", (el, r_i, c_i), cell)
 
+        total_chars_est = sum(len(t) for t in trans_texts)
+        if eng_type == "ollama":
+            from .config import detect_nvidia_vram_mb
+
+            cps = 78.0 if detect_nvidia_vram_mb() else 20.0
+        elif eng_type == "gemini":
+            cps = 500.0
+        else:
+            cps = 120.0
+        est_secs = max(5, int(total_chars_est / cps) + 12)
+        est_min, est_rem = divmod(est_secs, 60)
+        est_txt = f"~{est_min} min {est_rem:02d} s" if est_min > 0 else f"~{est_rem} s"
+        console.print(
+            f"  [cyan]Tiempo estimado aproximado (sin caché):[/cyan] [bold]{est_txt}[/bold] "
+            f"[dim]({len(trans_texts)} segmentos, ~{total_chars_est:,} caracteres; mucho más rápido si hay caché)[/dim]"
+        )
+
         with Progress(
             SpinnerColumn(),
             TextColumn("[progress.description]{task.description}"),
             BarColumn(),
             TextColumn("[cyan]{task.completed}/{task.total}[/cyan]"),
             TimeElapsedColumn(),
+            TextColumn("[dim]restante[/dim]"),
+            TimeRemainingColumn(),
             console=console,
         ) as progress:
             task_id = progress.add_task(f"Traduciendo {len(trans_texts)} segmentos ({pdf_path.name})", total=max(1, len(trans_texts)))
