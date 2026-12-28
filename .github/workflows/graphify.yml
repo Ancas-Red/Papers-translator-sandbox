@@ -1,0 +1,86 @@
+name: Graphify Knowledge Graph
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "graphify-out/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: graphify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-graph:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv and graphifyy
+        run: |
+          pip install --quiet uv
+          uv tool install graphifyy
+
+      - name: Build local AST knowledge graph (zero LLM)
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          if [ ! -f .graphifyignore ]; then
+            cat <<'EOF' > .graphifyignore
+          .git/
+          node_modules/
+          .venv/
+          .venv_*/
+          venv/
+          dist/
+          build/
+          __pycache__/
+          .cache/
+          _cache/
+          graphify-out/
+          EOF
+          fi
+          OUT="$(graphify extract . --code-only --out . 2>&1)" || RC=$?
+          echo "$OUT"
+          if [ "${RC:-0}" -ne 0 ]; then
+            if echo "$OUT" | grep -qi "graph is empty"; then
+              echo "No parseable code files yet — skipping graph update cleanly."
+              exit 0
+            fi
+            exit "$RC"
+          fi
+          if [ -f graphify-out/graph.json ]; then
+            graphify cluster-only . --no-label
+          fi
+
+      - name: Commit graphify-out if changed
+        run: |
+          if [ ! -d graphify-out ]; then
+            echo "No graphify-out generated (probably no parseable code files)."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for f in graphify-out/GRAPH_REPORT.md graphify-out/graph.json graphify-out/graph.html; do
+            if [ -f "$f" ]; then
+              git add -f "$f"
+            fi
+          done
+          if git diff --cached --quiet; then
+            echo "No changes in graphify-out."
+            exit 0
+          fi
+          git commit -m "chore(graphify): update knowledge graph [skip ci]"
+          git push origin HEAD:${{ github.ref_name }}
